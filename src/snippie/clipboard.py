@@ -47,16 +47,26 @@ def _wl_msg(oid: int, op: int, payload: bytes = b"") -> bytes:
     return struct.pack("<II", oid, ((8 + len(payload)) << 16) | op) + payload
 
 
-def _write_fd_async(w_fd: int, data: bytes) -> None:
+def _write_fd_async(w_fd: int, data: bytes, timeout_s: float = 15.0) -> None:
     def _worker() -> None:
         try:
+            os.set_blocking(w_fd, False)
             view = memoryview(data)
             sent = 0
+            deadline = time.monotonic() + timeout_s
             while sent < len(view):
-                n = os.write(w_fd, view[sent:])
-                if n <= 0:
-                    break
-                sent += n
+                try:
+                    n = os.write(w_fd, view[sent:])
+                    if n <= 0:
+                        break
+                    sent += n
+                except BlockingIOError:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    _, wlist, _ = select.select([], [w_fd], [], min(0.5, rem))
+                    if not wlist:
+                        continue
         except OSError:
             pass
         finally:
@@ -82,6 +92,7 @@ class _WaylandClipboardPublisher:
         self._manager_id = 0
         self._device_id = 0
         self._sources: dict[int, dict[str, bytes]] = {}
+        self._retired_sources: set[int] = set()
         self._active = False
         self._wake_r, self._wake_w = os.pipe()
 
@@ -130,6 +141,7 @@ class _WaylandClipboardPublisher:
             while len(self._sources) >= 6:
                 old_id = min(self._sources)
                 self._sources.pop(old_id, None)
+                self._retired_sources.add(old_id)
                 try:
                     sock.sendall(_wl_msg(old_id, 1))  # source.destroy()
                 except OSError:
@@ -243,6 +255,7 @@ class _WaylandClipboardPublisher:
             self._next_id = 7
             self._free_ids.clear()
             self._sources.clear()
+            self._retired_sources.clear()
         self._active = True
         self._ready.set()
 
@@ -291,6 +304,7 @@ class _WaylandClipboardPublisher:
                             del_id = struct.unpack_from("<I", p, 0)[0]
                             if del_id >= 7:
                                 with self._send_lock:
+                                    self._retired_sources.discard(del_id)
                                     if del_id not in self._sources and del_id not in self._free_ids:
                                         self._free_ids.append(del_id)
                     elif oid == dev_id:
@@ -303,25 +317,37 @@ class _WaylandClipboardPublisher:
                                 self._destroy_offer(offer_id)
                         elif op == 2:  # finished
                             return True
-                    elif oid in self._sources:
-                        if op == 0 and len(p) >= 4:  # source.send(mime, fd)
-                            slen = struct.unpack_from("<I", p, 0)[0]
-                            mime = p[4 : 4 + slen - 1].decode("utf-8", "ignore") if slen > 0 else ""
+                    else:
+                        with self._send_lock:
+                            src_map = self._sources.get(oid)
+                            is_retired = oid in self._retired_sources
+                        if src_map is not None:
+                            if op == 0 and len(p) >= 4:  # source.send(mime, fd)
+                                slen = struct.unpack_from("<I", p, 0)[0]
+                                mime = p[4 : 4 + slen - 1].decode("utf-8", "ignore") if slen > 0 else ""
+                                send_fd = fds_queue.pop(0) if fds_queue else -1
+                                if send_fd >= 0:
+                                    _write_fd_async(send_fd, src_map.get(mime, b""))
+                            elif op == 1:  # source.cancelled() — another client took the clipboard
+                                with self._send_lock:
+                                    popped = self._sources.pop(oid, None)
+                                    remaining = len(self._sources)
+                                    if popped is not None:
+                                        self._retired_sources.add(oid)
+                                        if self._sock is not None:
+                                            try:
+                                                self._sock.sendall(_wl_msg(oid, 1))  # source.destroy()
+                                            except OSError:
+                                                pass
+                                if popped is not None and remaining == 0:
+                                    _invalidate_last_copied_digest()
+                        elif is_retired and op == 0:  # late source.send for just-cancelled/evicted source
                             send_fd = fds_queue.pop(0) if fds_queue else -1
                             if send_fd >= 0:
-                                data = self._sources.get(oid, {}).get(mime, b"")
-                                _write_fd_async(send_fd, data)
-                        elif op == 1:  # source.cancelled() — another client took the clipboard
-                            with self._send_lock:
-                                popped = self._sources.pop(oid, None)
-                                remaining = len(self._sources)
-                                if popped is not None and self._sock is not None:
-                                    try:
-                                        self._sock.sendall(_wl_msg(oid, 1))  # source.destroy()
-                                    except OSError:
-                                        pass
-                            if popped is not None and remaining == 0:
-                                _invalidate_last_copied_digest()
+                                try:
+                                    os.close(send_fd)
+                                except OSError:
+                                    pass
                 buf = buf[off:]
         finally:
             self._active = False
@@ -335,6 +361,7 @@ class _WaylandClipboardPublisher:
             with self._send_lock:
                 self._sock = None
                 self._sources.clear()
+                self._retired_sources.clear()
             try:
                 sock.close()
             except OSError:
