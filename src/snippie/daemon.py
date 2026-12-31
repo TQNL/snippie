@@ -29,6 +29,7 @@ from .clipboard import (
 from .config import APP_NAME, load_config, socket_path
 from .editor import SnipEditorWindow
 from .notify import ToastNotifier
+from .ocr import OcrInstallDialog, OcrManager
 from .overlay import SnipOverlay
 
 
@@ -55,6 +56,10 @@ class SnipperDaemon(QObject):
         self._app = app
         self._overlay: SnipOverlay | None = None
         self._editor: SnipEditorWindow | None = None
+        self._ocr = OcrManager(parent=self)
+        self._ocr.finished.connect(self._on_ocr_finished)
+        self._overlay_ocr_req_id: int | None = None
+        self._ocr_install_dialog: OcrInstallDialog | None = None
         self._notifier = ToastNotifier(self)
         self._notifier.editRequested.connect(self._open_editor_for_path)
         self._notifier.saveRequested.connect(self._save_path_dialog)
@@ -202,9 +207,23 @@ class SnipperDaemon(QObject):
             self._overlay = None
             copy_text_to_clipboard(color_text)
 
+        def on_ocr_region(img: QImage) -> None:
+            self._overlay_ocr_req_id = self._ocr.recognize_image(img)
+
+        def on_text_extracted(text: str) -> None:
+            self._overlay = None
+            self._overlay_ocr_req_id = None
+            copy_text_to_clipboard(text)
+
+        def on_ocr_install_requested() -> None:
+            self._overlay = None
+            self._overlay_ocr_req_id = None
+            QTimer.singleShot(0, self._prompt_ocr_install)
+
         def on_cancelled() -> None:
             dismissed_by_focus_loss = bool(getattr(overlay, "_dismissed_by_focus_loss", False))
             self._overlay = None
+            self._overlay_ocr_req_id = None
             if return_to_editor and not dismissed_by_focus_loss and self._editor is not None:
                 self._editor.show()
                 self._editor.activateWindow()
@@ -212,8 +231,39 @@ class SnipperDaemon(QObject):
         overlay.selectionPrepared.connect(on_selection_prepared)
         overlay.captured.connect(on_captured)
         overlay.colorPicked.connect(on_color_picked)
+        overlay.ocrRegionRequested.connect(on_ocr_region)
+        overlay.textExtracted.connect(on_text_extracted)
+        overlay.ocrInstallRequested.connect(on_ocr_install_requested)
         overlay.cancelled.connect(on_cancelled)
         overlay.showFullScreen()
+
+    def _on_ocr_finished(self, req_id: int, text: str, error: str) -> None:
+        if self._overlay_ocr_req_id != req_id:
+            return
+        self._overlay_ocr_req_id = None
+        if self._overlay is not None:
+            self._overlay.finish_ocr(text, error)
+
+    def _prompt_ocr_install(self) -> None:
+        if self._ocr_install_dialog is not None and self._ocr_install_dialog.isVisible():
+            self._ocr_install_dialog.raise_()
+            self._ocr_install_dialog.activateWindow()
+            return
+        dlg = OcrInstallDialog()
+        self._ocr_install_dialog = dlg
+
+        def _cleanup() -> None:
+            if self._ocr_install_dialog is dlg:
+                self._ocr_install_dialog = None
+            dlg.deleteLater()
+
+        dlg.finished.connect(lambda _code: _cleanup())
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def shutdown(self) -> None:
+        self._ocr.stop()
 
     def capture_fullscreen_now(self) -> None:
         cfg = load_config()
@@ -254,7 +304,7 @@ class SnipperDaemon(QObject):
 
     def _ensure_editor(self) -> SnipEditorWindow:
         if self._editor is None:
-            ed = SnipEditorWindow()
+            ed = SnipEditorWindow(ocr_manager=self._ocr)
             ed.newSnipRequested.connect(
                 lambda delay, mode: self.dispatch({"action": "snip", "delay": delay, "mode": mode, "return_to_editor": True})
             )
@@ -315,6 +365,7 @@ def run_daemon() -> int:
     try:
         return app.exec()
     finally:
+        _daemon.shutdown()
         stop_clipboard_publisher()
         signal.set_wakeup_fd(-1)
         sig_r.close()

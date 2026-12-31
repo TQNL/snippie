@@ -6,7 +6,7 @@ ICONDIR := $(PREFIX)/share/icons/hicolor/scalable/apps
 SYSTEMDDIR := $(HOME)/.config/systemd/user
 FORCE ?= 0
 
-.PHONY: all build-helper install install-system
+.PHONY: all build-helper install install-system install-ocr-system
 
 all: build-helper
 
@@ -43,3 +43,6 @@ _install-system-impl: build-helper
 	ln -sfn "$(LIBDIR)/bin/snippie" "$(BINDIR)/snippie"
 	python3 -m compileall -q -f "$(LIBDIR)/src/snippie"
 	@echo "Installed Snippie system-wide to $(LIBDIR) and $(BINDIR)."
+
+install-ocr-system:
+	PYTHONPATH="$(CURDIR)/src" python3 -m snippie.ocr --install-system

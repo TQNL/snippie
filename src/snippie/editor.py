@@ -4,10 +4,9 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-import shutil
 import subprocess
 
-from PyQt6.QtCore import QEvent, QObject, QProcess, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QAction,
     QActionGroup,
@@ -46,6 +45,7 @@ from .clipboard import (
 )
 from .config import load_config, runtime_dir, save_config
 from .icons import make_dot_icon, make_icon
+from .ocr import OcrInstallDialog, OcrManager, is_ocr_installed
 from .theme import current_palette
 from .widgets import EraserPopover, FluentStylePopover, FluentToolButton
 
@@ -59,7 +59,7 @@ class SnipEditorWindow(QMainWindow):
 
     newSnipRequested = pyqtSignal(int, str)  # (delay_seconds, mode)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, ocr_manager: OcrManager | None = None) -> None:
         super().__init__(parent)
         self._cfg = load_config()
         self._pal = current_palette()
@@ -67,8 +67,10 @@ class SnipEditorWindow(QMainWindow):
         self._active_shape = "rect"
         self._selected_mode = str(self._cfg.get("default_mode", "rectangle"))
         self._selected_delay = int(self._cfg.get("delay_seconds", 0))
-        self._ocr_proc: QProcess | None = None
-        self._ocr_tmp: Path | None = None
+        self._owns_ocr = ocr_manager is None
+        self._ocr = ocr_manager if ocr_manager is not None else OcrManager(parent=self)
+        self._ocr.finished.connect(self._on_ocr_finished)
+        self._ocr_req_id: int | None = None
         self._auto_fit: bool = True
         self._clipboard_dirty: bool = False
         self._has_edits: bool = False
@@ -82,7 +84,6 @@ class SnipEditorWindow(QMainWindow):
 
         self._paint_net_bin = Path.home() / ".local" / "bin" / "paint-dot-net"
         self._has_paint_net = self._paint_net_bin.exists()
-        self._has_tesseract = bool(shutil.which("tesseract"))
 
         # Silently pre-encode flattened PNG in RAM while idle (never writes to clipboard!)
         # Actual clipboard push happens ONCE when leaving/closing Snippie (zero history spam).
@@ -162,9 +163,8 @@ class SnipEditorWindow(QMainWindow):
             ("eraser", "Eraser — click stroke to remove; click again for Erase all ink"),
             ("shapes", "Shapes — Rectangle, Circle, Line, Arrow with Fill & Outline"),
             ("crop", "Image crop (Enter applies, Esc cancels)"),
+            ("ocr", "Text actions — extract & copy text (RapidOCR)"),
         ]
-        if self._has_tesseract:
-            tool_specs.append(("ocr", "Text actions — extract & copy text (OCR)"))
 
         for key, tip in tool_specs:
             btn = FluentToolButton(self._pal, self._top_bar)
@@ -701,7 +701,10 @@ class SnipEditorWindow(QMainWindow):
         self._flush_auto_copy()
         if self._active_tool == "crop":
             self._cancel_crop()
+        self._ocr_req_id = None
         self._ocr_drawer.setVisible(False)
+        if self._owns_ocr:
+            self._ocr.stop()
         super().closeEvent(event)
 
     def _fit_zoom(self) -> None:
@@ -909,32 +912,29 @@ class SnipEditorWindow(QMainWindow):
     def _run_ocr_async(self) -> None:
         if not self._canvas.has_image():
             return
-        if self._ocr_proc is not None and self._ocr_proc.state() != QProcess.ProcessState.NotRunning:
+        if self._ocr_req_id is not None:
             return
-        tmp = runtime_dir() / f"ocr_input_{datetime.now().strftime('%H%M%S%f')}.png"
-        self._canvas.render_flattened().save(str(tmp), "PNG")
-        self._ocr_tmp = tmp
-        self._status_left.setText("Recognizing text…")
-
-        proc = QProcess(self)
-        self._ocr_proc = proc
-        proc.finished.connect(self._on_ocr_finished)
-        proc.start("tesseract", [str(tmp), "stdout"])
-
-    def _on_ocr_finished(self) -> None:
-        proc = self._ocr_proc
-        self._ocr_proc = None
-        if self._ocr_tmp is not None:
+        if not is_ocr_installed():
+            self._in_modal_dialog = True
             try:
-                self._ocr_tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-            self._ocr_tmp = None
-        text = ""
-        if proc is not None:
-            text = bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace").strip()
-            proc.deleteLater()
-        self._ocr_text.setPlainText(text or "(No text detected in this snip.)")
+                dlg = OcrInstallDialog(parent=self)
+                dlg.exec()
+            finally:
+                self._in_modal_dialog = False
+            if not is_ocr_installed():
+                return
+        img = self._canvas.render_flattened()
+        self._status_left.setText("Recognizing text…")
+        self._ocr_req_id = self._ocr.recognize_image(img)
+
+    def _on_ocr_finished(self, req_id: int, text: str, error: str) -> None:
+        if self._ocr_req_id != req_id:
+            return
+        self._ocr_req_id = None
+        if error:
+            self._ocr_text.setPlainText(f"(OCR error: {error})")
+        else:
+            self._ocr_text.setPlainText(text.strip() or "(No text detected in this snip.)")
         self._ocr_drawer.setVisible(True)
         self._update_status()
 

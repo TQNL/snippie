@@ -22,6 +22,7 @@ from .config import APP_NAME, load_config
 from .daemon import run_daemon, send_daemon_command
 from .editor import SnipEditorWindow
 from .notify import ToastNotifier
+from .ocr import OcrInstallDialog, OcrManager
 from .overlay import MODES, SnipOverlay
 
 
@@ -32,7 +33,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--daemon", action="store_true", help="Run warm background daemon for instant snips.")
     parser.add_argument("--snip", action="store_true", help="Open Windows 11 capture bar overlay (default).")
-    parser.add_argument("--mode", choices=(*MODES, "colorpicker"), default=None, help="Initial capture mode for --snip.")
+    parser.add_argument("--mode", choices=(*MODES, "ocr", "colorpicker"), default=None, help="Initial capture mode for --snip.")
     parser.add_argument("--fullscreen", action="store_true", help="Instantly capture full screen to clipboard.")
     parser.add_argument("--active-window", action="store_true", help="Instantly capture active window to clipboard.")
     parser.add_argument("--editor", nargs="?", const="", default=None, help="Open the Windows 11 markup editor (optional image path).")
@@ -95,8 +96,10 @@ def main(argv: list[str] | None = None) -> int:
         initial_mode=mode,
         confirm_pill=bool(cfg.get("confirm_pill_after_snip", True)),
     )
-    # Keep strong reference to editor in standalone mode so Qt doesn't GC it after callback returns
+    # Keep strong reference to editor & OCR worker in standalone mode so Qt doesn't GC them
     holder: dict[str, object] = {}
+    ocr_mgr = OcrManager(parent=app)
+    ocr_state: dict[str, int | None] = {"req_id": None}
 
     def on_prepared(img: QImage) -> None:
         preencode_image_async(img)
@@ -105,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
         will_edit = action == "edit" or bool(cfg.get("open_editor_after_snip", False))
         if will_edit:
             auto_save_image(img, cfg=cfg)
-            ed = SnipEditorWindow()
+            ed = SnipEditorWindow(ocr_manager=ocr_mgr)
             holder["editor"] = ed
             if cfg.get("auto_copy_edits", True):
                 preencode_image_async(img)
@@ -133,12 +136,40 @@ def main(argv: list[str] | None = None) -> int:
         copy_text_to_clipboard(color_text)
         QTimer.singleShot(150, app.quit)
 
+    def on_ocr_region(img: QImage) -> None:
+        ocr_state["req_id"] = ocr_mgr.recognize_image(img)
+
+    def on_ocr_finished(req_id: int, text: str, error: str) -> None:
+        if ocr_state["req_id"] != req_id:
+            return
+        ocr_state["req_id"] = None
+        overlay.finish_ocr(text, error)
+
+    def on_text_extracted(text: str) -> None:
+        copy_text_to_clipboard(text)
+        QTimer.singleShot(150, app.quit)
+
+    def on_ocr_install_requested() -> None:
+        def _show_dlg() -> None:
+            dlg = OcrInstallDialog()
+            dlg.exec()
+            app.quit()
+
+        QTimer.singleShot(0, _show_dlg)
+
+    ocr_mgr.finished.connect(on_ocr_finished)
     overlay.selectionPrepared.connect(on_prepared)
     overlay.captured.connect(on_captured)
     overlay.colorPicked.connect(on_color_picked)
+    overlay.ocrRegionRequested.connect(on_ocr_region)
+    overlay.textExtracted.connect(on_text_extracted)
+    overlay.ocrInstallRequested.connect(on_ocr_install_requested)
     overlay.cancelled.connect(app.quit)
     overlay.showFullScreen()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        ocr_mgr.stop()
 
 
 if __name__ == "__main__":

@@ -32,6 +32,7 @@ from PyQt6.QtWidgets import (
 from .capture import CaptureResult, WindowBox
 from .config import load_config, save_config
 from .icons import make_icon
+from .ocr import is_ocr_installed
 from .theme import ThemePalette, current_palette
 
 MODES = ("rectangle", "freeform", "window", "fullscreen")
@@ -116,10 +117,9 @@ class _ModeButton(QPushButton):
 
 
 class _CaptureBar(QFrame):
-    """Floating centered Windows 11 Fluent capture toolbar (image-only + OCR slot + Color Picker)."""
+    """Floating centered Windows 11 Fluent capture toolbar (image-only + Text Extractor + Color Picker)."""
 
     modeSelected = pyqtSignal(str)
-    ocrRequested = pyqtSignal()
     closeRequested = pyqtSignal()
 
     def __init__(self, pal: ThemePalette, initial_mode: str = "rectangle", parent: QWidget | None = None) -> None:
@@ -165,8 +165,8 @@ class _CaptureBar(QFrame):
         layout.addWidget(div1)
         layout.addSpacing(4)
 
-        ocr_btn = _ModeButton("ocr", "Text Extractor / OCR — coming soon (5 / T)", pal, self)
-        ocr_btn.clicked.connect(self.ocrRequested.emit)
+        ocr_btn = _ModeButton("ocr", "Text Extractor — drag to copy text (5 / T)", pal, self)
+        ocr_btn.clicked.connect(lambda _=False: self.modeSelected.emit("ocr"))
         layout.addWidget(ocr_btn)
         self._buttons["ocr"] = ocr_btn
 
@@ -453,6 +453,9 @@ class SnipOverlay(QWidget):
     selectionPrepared = pyqtSignal(QImage)  # Warm RAM PNG pre-encode only (no clipboard write)
     captured = pyqtSignal(QImage, str)  # (image, action: "done" | "edit" | "save")
     colorPicked = pyqtSignal(str)  # Formatted color string (HEX / RGB / HSL), no screenshot capture
+    ocrRegionRequested = pyqtSignal(QImage)  # Full-res physical pixel crop for RapidOCR
+    textExtracted = pyqtSignal(str)  # Plain UTF-8 text from RapidOCR, no image capture
+    ocrInstallRequested = pyqtSignal()  # Overlay closed first; caller shows native install dialog
     cancelled = pyqtSignal()
 
     def __init__(
@@ -467,11 +470,13 @@ class SnipOverlay(QWidget):
         self._pal = current_palette()
         self._capture = capture
         self._windows = windows
-        self._mode = initial_mode if initial_mode in (*MODES, "colorpicker") else "rectangle"
+        self._mode = initial_mode if initial_mode in (*MODES, "ocr", "colorpicker") else "rectangle"
         self._confirm_pill = confirm_pill
 
         self._dragging = False
         self._has_selection = False
+        self._ocr_busy = False
+        self._ocr_dots = 0
         self._adjust_handle: str | None = None
         self._adjust_start = QPointF()
         self._adjust_orig = QRectF()
@@ -504,7 +509,11 @@ class SnipOverlay(QWidget):
 
         self._notice_timer = QTimer(self)
         self._notice_timer.setSingleShot(True)
-        self._notice_timer.setInterval(2200)
+        self._notice_timer.setInterval(2400)
+
+        self._ocr_busy_timer = QTimer(self)
+        self._ocr_busy_timer.setInterval(320)
+        self._ocr_busy_timer.timeout.connect(self._tick_ocr_busy)
 
         # Pre-cached badge fonts & metrics (zero allocation during 120 Hz repaints)
         self._badge_font = QFont("Noto Sans", 9)
@@ -534,7 +543,6 @@ class SnipOverlay(QWidget):
 
         self._bar = _CaptureBar(self._pal, initial_mode=self._mode, parent=self)
         self._bar.modeSelected.connect(self._on_mode_selected)
-        self._bar.ocrRequested.connect(self._on_ocr_requested)
         self._bar.closeRequested.connect(self._cancel_or_done)
 
         self._action_pill = _ActionPill(self._pal, parent=self)
@@ -612,8 +620,9 @@ class SnipOverlay(QWidget):
         self._color_pill.setVisible(True)
         self._color_pill.raise_()
 
-    def _on_ocr_requested(self) -> None:
-        self._notice_pill.show_message("Text Extractor (OCR) — planned (not enabled yet)")
+    def _show_notice(self, message: str, auto_hide_ms: int = 2400) -> None:
+        self._notice_timer.stop()
+        self._notice_pill.show_message(message)
         pw = self._notice_pill.width()
         px = max(12, (self.width() - pw) // 2)
         anchor = self._color_pill if self._color_pill.isVisible() else self._bar
@@ -621,7 +630,70 @@ class SnipOverlay(QWidget):
         self._notice_pill.move(px, py)
         self._notice_pill.setVisible(True)
         self._notice_pill.raise_()
-        self._notice_timer.start()
+        if auto_hide_ms > 0:
+            self._notice_timer.start(auto_hide_ms)
+
+    def _tick_ocr_busy(self) -> None:
+        if not self._ocr_busy or self._closing:
+            self._ocr_busy_timer.stop()
+            return
+        self._ocr_dots = (self._ocr_dots % 3) + 1
+        self._show_notice("Extracting text" + "." * self._ocr_dots, auto_hide_ms=0)
+
+    def _request_ocr_install(self) -> None:
+        if self._closing:
+            return
+        self._deactivate_timer.stop()
+        self._notice_timer.stop()
+        self._ocr_busy_timer.stop()
+        self._ocr_busy = False
+        self._closing = True
+        self.hide()
+        self.ocrInstallRequested.emit()
+        self.close()
+
+    def _enter_ocr_mode(self) -> None:
+        if not is_ocr_installed():
+            self._request_ocr_install()
+            return
+        self._mode = "ocr"
+        self._ocr_busy = False
+        self._ocr_busy_timer.stop()
+        self._clear_selection()
+        self._bar.set_mode("ocr")
+        self._hovered_win = None
+        self._color_pill.setVisible(False)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self._show_notice("Drag over text to extract & copy", auto_hide_ms=2200)
+        self.update()
+
+    def finish_ocr(self, text: str, error: str = "") -> None:
+        """Deliver RapidOCR result back to the active overlay."""
+        if self._closing or not self._ocr_busy:
+            return
+        self._ocr_busy = False
+        self._ocr_busy_timer.stop()
+        self.setCursor(Qt.CursorShape.CrossCursor)
+
+        if error:
+            self._sel_rect = QRectF()
+            self._show_notice(f"OCR error: {error}", auto_hide_ms=3500)
+            self.update()
+            return
+
+        cleaned = text.strip()
+        if not cleaned:
+            self._sel_rect = QRectF()
+            self._show_notice("No text found — drag again or press Esc", auto_hide_ms=2600)
+            self.update()
+            return
+
+        self._deactivate_timer.stop()
+        self._notice_timer.stop()
+        self._closing = True
+        self.hide()
+        self.textExtracted.emit(cleaned)
+        self.close()
 
     def _on_color_format_changed(self, fmt: str) -> None:
         if fmt not in COLOR_FORMATS:
@@ -701,6 +773,11 @@ class SnipOverlay(QWidget):
             self._position_color_pill()
             self._update_picker_at_logical(QPointF(self.mapFromGlobal(QCursor.pos())))
             self.update()
+        elif self._mode == "ocr":
+            if not is_ocr_installed():
+                QTimer.singleShot(0, self._request_ocr_install)
+            else:
+                self._show_notice("Drag over text to extract & copy", auto_hide_ms=2200)
 
     def _arm_deactivate(self) -> None:
         if not self._closing and self.isVisible():
@@ -750,6 +827,9 @@ class SnipOverlay(QWidget):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._deactivate_timer.stop()
+        self._notice_timer.stop()
+        self._ocr_busy_timer.stop()
+        self._ocr_busy = False
         app = QGuiApplication.instance()
         if app is not None:
             try:
@@ -773,8 +853,13 @@ class SnipOverlay(QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor if self._mode == "window" else Qt.CursorShape.CrossCursor)
 
     def _on_mode_selected(self, mode: str) -> None:
+        if self._ocr_busy:
+            return
         self._notice_timer.stop()
         self._notice_pill.setVisible(False)
+        if mode == "ocr":
+            self._enter_ocr_mode()
+            return
         if mode == "colorpicker":
             self._enter_color_picker()
             return
@@ -795,6 +880,9 @@ class SnipOverlay(QWidget):
         if self._closing:
             return
         self._deactivate_timer.stop()
+        self._notice_timer.stop()
+        self._ocr_busy_timer.stop()
+        self._ocr_busy = False
         if self._pending_image is not None:
             self._commit_pending("done")
             return
@@ -956,17 +1044,18 @@ class SnipOverlay(QWidget):
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
                 self._commit_pending("done")
                 return
+        if self._ocr_busy:
+            return
         mode_map = {
             Qt.Key.Key_1: "rectangle",
             Qt.Key.Key_2: "freeform",
             Qt.Key.Key_3: "window",
             Qt.Key.Key_4: "fullscreen",
+            Qt.Key.Key_5: "ocr",
+            Qt.Key.Key_T: "ocr",
             Qt.Key.Key_6: "colorpicker",
             Qt.Key.Key_C: "colorpicker",
         }
-        if key in (Qt.Key.Key_5, Qt.Key.Key_T):
-            self._on_ocr_requested()
-            return
         if key in mode_map:
             self._on_mode_selected(mode_map[key])
             return
@@ -1007,6 +1096,9 @@ class SnipOverlay(QWidget):
                 return
             super().keyPressEvent(event)
             return
+        if self._mode == "ocr":
+            super().keyPressEvent(event)
+            return
         if key == Qt.Key.Key_M and (event.modifiers() & Qt.KeyboardModifier.AltModifier):
             cur_idx = MODES.index(self._mode) if self._mode in MODES else 0
             self._on_mode_selected(MODES[(cur_idx + 1) % 3])
@@ -1034,6 +1126,8 @@ class SnipOverlay(QWidget):
 
         if event.button() != Qt.MouseButton.LeftButton:
             return
+        if self._ocr_busy:
+            return
 
         pos = event.position()
         if self._bar.isVisible() and self._bar.geometry().contains(pos.toPoint()):
@@ -1046,6 +1140,17 @@ class SnipOverlay(QWidget):
         if self._mode == "colorpicker":
             self._update_picker_at_logical(pos)
             self._commit_color_pick()
+            return
+
+        if self._mode == "ocr":
+            self._notice_timer.stop()
+            self._notice_pill.setVisible(False)
+            self._dragging = True
+            self._start_pt = pos
+            self._current_pt = pos
+            if pos.y() < 90:
+                self._set_bar_faded(True)
+            self.update()
             return
 
         if self._has_selection and self._mode == "rectangle":
@@ -1153,7 +1258,7 @@ class SnipOverlay(QWidget):
             self._update_hovered_window(pos)
             return
 
-        if not self._dragging:
+        if self._ocr_busy or not self._dragging:
             return
         self._current_pt = pos
         if self._mode == "freeform":
@@ -1177,10 +1282,28 @@ class SnipOverlay(QWidget):
                 self._set_bar_faded(False)
             return
 
-        if not self._dragging:
+        if self._ocr_busy or not self._dragging:
             return
         self._dragging = False
         self._current_pt = event.position()
+
+        if self._mode == "ocr":
+            r = self._current_rect_logical()
+            img = self._crop_logical_rect(r)
+            self._set_bar_faded(False)
+            if img is not None:
+                self._sel_rect = r
+                self._ocr_busy = True
+                self._ocr_dots = 1
+                self.setCursor(Qt.CursorShape.WaitCursor)
+                self._show_notice("Extracting text.", auto_hide_ms=0)
+                self._ocr_busy_timer.start()
+                self.update()
+                self.ocrRegionRequested.emit(img)
+                return
+            self._sel_rect = QRectF()
+            self.update()
+            return
 
         if self._mode == "rectangle":
             r = self._current_rect_logical()
@@ -1237,8 +1360,8 @@ class SnipOverlay(QWidget):
         sel_rect: QRectF | None = None
         cutout: QPainterPath | None = None
 
-        if self._mode == "rectangle":
-            if self._dragging or self._has_selection:
+        if self._mode in ("rectangle", "ocr"):
+            if self._dragging or self._has_selection or (self._mode == "ocr" and self._ocr_busy):
                 sel_rect = self._current_rect_logical() if self._dragging else self._sel_rect
             if sel_rect is not None and sel_rect.width() >= 1 and sel_rect.height() >= 1:
                 self._fill_dim_outside_rect(p, sel_rect)
@@ -1294,6 +1417,20 @@ class SnipOverlay(QWidget):
             pw = max(1, int(round(sel_rect.width() * sx)))
             ph = max(1, int(round(sel_rect.height() * sy)))
             self._draw_badge(p, f"{pw} × {ph}", sel_rect, prefer_top=self._has_selection)
+
+        elif self._mode == "ocr" and sel_rect is not None and sel_rect.width() >= 2 and sel_rect.height() >= 2:
+            p.setPen(QPen(QColor(self._pal.accent), 2.8))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(sel_rect)
+            p.setPen(QPen(QColor(255, 255, 255, 240), 1.3))
+            p.drawRect(sel_rect)
+            if self._ocr_busy:
+                self._draw_badge(p, "Extracting…", sel_rect, prefer_top=False)
+            else:
+                sx, sy = self._scale_factors()
+                pw = max(1, int(round(sel_rect.width() * sx)))
+                ph = max(1, int(round(sel_rect.height() * sy)))
+                self._draw_badge(p, f"{pw} × {ph}", sel_rect, prefer_top=False)
 
         elif self._mode == "freeform" and cutout is not None:
             p.setPen(QPen(QColor(96, 205, 255, 160), 4.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
