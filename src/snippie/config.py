@@ -21,6 +21,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auto_save_dir": str(Path.home() / "Pictures" / "Screenshots"),
     "include_cursor": False,
     "delay_seconds": 0,
+    "color_picker_format": "hex",  # "hex", "rgb", "hsl"
 }
 
 _cfg_cache: tuple[int, dict[str, Any]] | None = None

@@ -289,6 +289,28 @@ def _cached_icon(name: str, color: str, size: int, accent_dot: str, dpr: float) 
         p.drawEllipse(QRectF(s * 0.10, s * 0.10, s * 0.80, s * 0.80))
         p.drawLine(QPointF(s * 0.23, s * 0.77), QPointF(s * 0.77, s * 0.23))
 
+    elif name == "eyedropper":
+        # Crisp Windows 11 Fluent diagonal color picker / pipette
+        p.setPen(_pen(color, 1.7))
+        # Tapered pipette body from bottom-left tip to upper-right collar
+        body = QPainterPath()
+        body.moveTo(s * 0.14, s * 0.86)
+        body.lineTo(s * 0.22, s * 0.64)
+        body.lineTo(s * 0.56, s * 0.30)
+        body.lineTo(s * 0.70, s * 0.44)
+        body.lineTo(s * 0.36, s * 0.78)
+        body.closeSubpath()
+        p.drawPath(body)
+        # Collar flange
+        p.drawLine(QPointF(s * 0.49, s * 0.23), QPointF(s * 0.77, s * 0.51))
+        # Rounded rubber bulb at top-right
+        bulb = QPainterPath()
+        bulb.moveTo(s * 0.58, s * 0.28)
+        bulb.lineTo(s * 0.70, s * 0.16)
+        bulb.cubicTo(s * 0.77, s * 0.09, s * 0.91, s * 0.23, s * 0.84, s * 0.30)
+        bulb.lineTo(s * 0.72, s * 0.42)
+        p.drawPath(bulb)
+
     p.end()
     return QIcon(px)
 

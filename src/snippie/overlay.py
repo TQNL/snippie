@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import colorsys
+
 from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QCloseEvent,
@@ -16,6 +18,7 @@ from PyQt6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QWheelEvent,
 )
 from PyQt6.QtWidgets import (
     QFrame,
@@ -27,11 +30,26 @@ from PyQt6.QtWidgets import (
 )
 
 from .capture import CaptureResult, WindowBox
+from .config import load_config, save_config
 from .icons import make_icon
 from .theme import ThemePalette, current_palette
 
 MODES = ("rectangle", "freeform", "window", "fullscreen")
+COLOR_FORMATS = ("hex", "rgb", "hsl")
+_LOUPE_GRIDS = (7, 11, 15)  # odd pixel widths (7x7, 11x11, 15x15)
 _DIM_COLOR = QColor(0, 0, 0, 112)
+
+
+def format_color(color: QColor, fmt: str = "hex") -> str:
+    """Format a QColor as HEX (#RRGGBB), RGB (rgb(r, g, b)), or HSL (hsl(h, s%, l%))."""
+    r, g, b = color.red(), color.green(), color.blue()
+    f = (fmt or "hex").lower()
+    if f == "rgb":
+        return f"rgb({r}, {g}, {b})"
+    if f == "hsl":
+        h, l, s = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+        return f"hsl({int(round(h * 360.0)) % 360}, {int(round(s * 100.0))}%, {int(round(l * 100.0))}%)"
+    return f"#{r:02X}{g:02X}{b:02X}"
 
 
 class _ModeButton(QPushButton):
@@ -98,9 +116,10 @@ class _ModeButton(QPushButton):
 
 
 class _CaptureBar(QFrame):
-    """Floating centered Windows 11 Fluent capture toolbar."""
+    """Floating centered Windows 11 Fluent capture toolbar (image-only + OCR slot + Color Picker)."""
 
     modeSelected = pyqtSignal(str)
+    ocrRequested = pyqtSignal()
     closeRequested = pyqtSignal()
 
     def __init__(self, pal: ThemePalette, initial_mode: str = "rectangle", parent: QWidget | None = None) -> None:
@@ -139,11 +158,28 @@ class _CaptureBar(QFrame):
             layout.addWidget(btn)
             self._buttons[key] = btn
 
-        div = QFrame(self)
-        div.setFixedSize(1, 26)
-        div.setStyleSheet(f"background-color: {pal.divider}; border: none;")
+        div1 = QFrame(self)
+        div1.setFixedSize(1, 26)
+        div1.setStyleSheet(f"background-color: {pal.divider}; border: none;")
         layout.addSpacing(4)
-        layout.addWidget(div)
+        layout.addWidget(div1)
+        layout.addSpacing(4)
+
+        ocr_btn = _ModeButton("ocr", "Text Extractor / OCR — coming soon (5 / T)", pal, self)
+        ocr_btn.clicked.connect(self.ocrRequested.emit)
+        layout.addWidget(ocr_btn)
+        self._buttons["ocr"] = ocr_btn
+
+        picker_btn = _ModeButton("eyedropper", "Color Picker — sample pixel HEX / RGB / HSL (6 / C)", pal, self)
+        picker_btn.clicked.connect(lambda _=False: self.modeSelected.emit("colorpicker"))
+        layout.addWidget(picker_btn)
+        self._buttons["colorpicker"] = picker_btn
+
+        div2 = QFrame(self)
+        div2.setFixedSize(1, 26)
+        div2.setStyleSheet(f"background-color: {pal.divider}; border: none;")
+        layout.addSpacing(4)
+        layout.addWidget(div2)
         layout.addSpacing(4)
 
         close_btn = _ModeButton("close", "Close (Esc)", pal, self)
@@ -156,6 +192,164 @@ class _CaptureBar(QFrame):
     def set_mode(self, mode: str) -> None:
         for k, btn in self._buttons.items():
             btn.set_active(k == mode)
+
+
+class _ColorFormatPill(QFrame):
+    """Floating format selector pill below the capture bar while Color Picker is active."""
+
+    formatChanged = pyqtSignal(str)
+
+    def __init__(self, pal: ThemePalette, initial_fmt: str = "hex", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._pal = pal
+        self._fmt = initial_fmt if initial_fmt in COLOR_FORMATS else "hex"
+        self.setObjectName("ColorFormatPill")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(
+            f"""
+            #ColorFormatPill {{
+                background-color: {pal.surface_rgba};
+                border: 1px solid {pal.border_strong};
+                border-radius: 10px;
+            }}
+            QPushButton[role="fmt"] {{
+                background-color: transparent;
+                color: {pal.text};
+                border: 1px solid transparent;
+                border-radius: 6px;
+                padding: 4px 10px;
+                font-size: 12.5px;
+                font-weight: 600;
+            }}
+            QPushButton[role="fmt"]:hover {{
+                background-color: {pal.hover_bg};
+            }}
+            QPushButton[role="fmt"][active="true"] {{
+                background-color: {pal.accent};
+                color: {pal.accent_text};
+            }}
+            QLabel#ColorValLbl {{
+                color: {pal.text};
+                font-family: "Noto Sans Mono", "DejaVu Sans Mono", monospace;
+                font-size: 12.5px;
+                font-weight: 600;
+                padding: 0 6px 0 2px;
+                background: transparent;
+            }}
+            QLabel#ColorHintLbl {{
+                color: {pal.text_muted};
+                font-size: 11.5px;
+                padding: 0 6px 0 2px;
+                background: transparent;
+            }}
+            """
+        )
+
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(22)
+        shadow.setOffset(0, 6)
+        shadow.setColor(QColor(0, 0, 0, pal.shadow_alpha))
+        self.setGraphicsEffect(shadow)
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(8, 5, 10, 5)
+        row.setSpacing(4)
+
+        self._swatch = QFrame(self)
+        self._swatch.setFixedSize(18, 18)
+        self._swatch.setStyleSheet(f"background-color: #000000; border: 1px solid {pal.border_strong}; border-radius: 4px;")
+        row.addWidget(self._swatch)
+        row.addSpacing(2)
+
+        self._val_lbl = QLabel("#000000", self)
+        self._val_lbl.setObjectName("ColorValLbl")
+        self._val_lbl.setMinimumWidth(148)
+        row.addWidget(self._val_lbl)
+
+        div = QFrame(self)
+        div.setFixedSize(1, 20)
+        div.setStyleSheet(f"background-color: {pal.divider}; border: none;")
+        row.addWidget(div)
+        row.addSpacing(2)
+
+        self._fmt_btns: dict[str, QPushButton] = {}
+        for fmt_key, label, tip in (
+            ("hex", "HEX", "Copy as #RRGGBB (H)"),
+            ("rgb", "RGB", "Copy as rgb(r, g, b) (R)"),
+            ("hsl", "HSL", "Copy as hsl(h, s%, l%) (L)"),
+        ):
+            btn = QPushButton(label, self)
+            btn.setProperty("role", "fmt")
+            btn.setProperty("active", fmt_key == self._fmt)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setToolTip(tip)
+            btn.clicked.connect(lambda _=False, k=fmt_key: self._select_format(k))
+            row.addWidget(btn)
+            self._fmt_btns[fmt_key] = btn
+
+        hint = QLabel("Click to copy · Scroll to zoom", self)
+        hint.setObjectName("ColorHintLbl")
+        row.addWidget(hint)
+        self.adjustSize()
+
+    def _select_format(self, fmt: str) -> None:
+        if fmt not in COLOR_FORMATS or fmt == self._fmt:
+            return
+        self.set_format(fmt)
+        self.formatChanged.emit(fmt)
+
+    def set_format(self, fmt: str) -> None:
+        self._fmt = fmt if fmt in COLOR_FORMATS else "hex"
+        for k, btn in self._fmt_btns.items():
+            btn.setProperty("active", k == self._fmt)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def set_sample(self, color: QColor) -> None:
+        hex_bg = f"#{color.red():02X}{color.green():02X}{color.blue():02X}"
+        self._swatch.setStyleSheet(f"background-color: {hex_bg}; border: 1px solid {self._pal.border_strong}; border-radius: 4px;")
+        self._val_lbl.setText(format_color(color, self._fmt))
+
+
+class _NoticePill(QFrame):
+    """Compact non-intrusive status pill below the capture bar (e.g., planned OCR slot notice)."""
+
+    def __init__(self, pal: ThemePalette, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("NoticePill")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(
+            f"""
+            #NoticePill {{
+                background-color: {pal.surface_rgba};
+                border: 1px solid {pal.border_strong};
+                border-radius: 9px;
+            }}
+            QLabel#NoticeLbl {{
+                color: {pal.text};
+                font-size: 12.5px;
+                font-weight: 500;
+                padding: 5px 12px;
+                background: transparent;
+            }}
+            """
+        )
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(18)
+        shadow.setOffset(0, 4)
+        shadow.setColor(QColor(0, 0, 0, pal.shadow_alpha))
+        self.setGraphicsEffect(shadow)
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(4, 2, 4, 2)
+        self._lbl = QLabel("", self)
+        self._lbl.setObjectName("NoticeLbl")
+        row.addWidget(self._lbl)
+
+    def show_message(self, text: str) -> None:
+        self._lbl.setText(text)
+        self.adjustSize()
 
 
 class _ActionPill(QFrame):
@@ -258,6 +452,7 @@ class SnipOverlay(QWidget):
 
     selectionPrepared = pyqtSignal(QImage)  # Warm RAM PNG pre-encode only (no clipboard write)
     captured = pyqtSignal(QImage, str)  # (image, action: "done" | "edit" | "save")
+    colorPicked = pyqtSignal(str)  # Formatted color string (HEX / RGB / HSL), no screenshot capture
     cancelled = pyqtSignal()
 
     def __init__(
@@ -272,7 +467,7 @@ class SnipOverlay(QWidget):
         self._pal = current_palette()
         self._capture = capture
         self._windows = windows
-        self._mode = initial_mode if initial_mode in MODES else "rectangle"
+        self._mode = initial_mode if initial_mode in (*MODES, "colorpicker") else "rectangle"
         self._confirm_pill = confirm_pill
 
         self._dragging = False
@@ -291,12 +486,25 @@ class SnipOverlay(QWidget):
         self._closing = False
         self._armed_for_deactivate = False
         self._dismissed_by_focus_loss = False
+
+        # Color Picker state
+        cfg_fmt = str(load_config().get("color_picker_format", "hex")).lower()
+        self._color_format: str = cfg_fmt if cfg_fmt in COLOR_FORMATS else "hex"
+        self._loupe_idx: int = 1  # default 11x11 physical pixels
+        self._picker_pos: QPointF = QPointF()
+        self._picker_px: tuple[int, int] = (0, 0)
+        self._picker_over_chrome: bool = False
+
         # Debounce focus-loss slightly (120ms) so 1ms Wayland clipboard grabs from wl-copy
         # (ApplicationInactive -> ApplicationActive) never falsely close the overlay!
         self._deactivate_timer = QTimer(self)
         self._deactivate_timer.setSingleShot(True)
         self._deactivate_timer.setInterval(120)
         self._deactivate_timer.timeout.connect(self._confirm_focus_loss)
+
+        self._notice_timer = QTimer(self)
+        self._notice_timer.setSingleShot(True)
+        self._notice_timer.setInterval(2200)
 
         # Pre-cached badge fonts & metrics (zero allocation during 120 Hz repaints)
         self._badge_font = QFont("Noto Sans", 9)
@@ -305,6 +513,11 @@ class SnipOverlay(QWidget):
         self._win_font = QFont("Noto Sans", 9)
         self._win_font.setWeight(QFont.Weight.DemiBold)
         self._win_fm = QFontMetrics(self._win_font)
+        self._mono_font = QFont("Noto Sans Mono", 9)
+        self._mono_font.setWeight(QFont.Weight.DemiBold)
+        self._mono_fm = QFontMetrics(self._mono_font)
+        self._coord_font = QFont("Noto Sans", 8)
+        self._coord_fm = QFontMetrics(self._coord_font)
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -321,6 +534,7 @@ class SnipOverlay(QWidget):
 
         self._bar = _CaptureBar(self._pal, initial_mode=self._mode, parent=self)
         self._bar.modeSelected.connect(self._on_mode_selected)
+        self._bar.ocrRequested.connect(self._on_ocr_requested)
         self._bar.closeRequested.connect(self._cancel_or_done)
 
         self._action_pill = _ActionPill(self._pal, parent=self)
@@ -328,6 +542,14 @@ class SnipOverlay(QWidget):
         self._action_pill.editClicked.connect(lambda: self._commit_pending("edit"))
         self._action_pill.saveClicked.connect(lambda: self._commit_pending("save"))
         self._action_pill.doneClicked.connect(lambda: self._commit_pending("done"))
+
+        self._color_pill = _ColorFormatPill(self._pal, initial_fmt=self._color_format, parent=self)
+        self._color_pill.setVisible(False)
+        self._color_pill.formatChanged.connect(self._on_color_format_changed)
+
+        self._notice_pill = _NoticePill(self._pal, parent=self)
+        self._notice_pill.setVisible(False)
+        self._notice_timer.timeout.connect(self._notice_pill.hide)
 
         self._position_bar()
 
@@ -337,6 +559,8 @@ class SnipOverlay(QWidget):
 
         if self._mode == "window":
             self.setCursor(Qt.CursorShape.PointingHandCursor)
+        elif self._mode == "colorpicker":
+            self._enter_color_picker()
 
     def _bar_reserved_rect(self) -> QRectF:
         self._bar.adjustSize()
@@ -378,11 +602,88 @@ class SnipOverlay(QWidget):
         self._action_pill.setVisible(True)
         self._action_pill.raise_()
 
+    def _position_color_pill(self) -> None:
+        self._position_bar()
+        self._color_pill.adjustSize()
+        pw = self._color_pill.width()
+        px = max(12, (self.width() - pw) // 2)
+        py = self._bar.y() + self._bar.height() + 10
+        self._color_pill.move(px, py)
+        self._color_pill.setVisible(True)
+        self._color_pill.raise_()
+
+    def _on_ocr_requested(self) -> None:
+        self._notice_pill.show_message("Text Extractor (OCR) — planned (not enabled yet)")
+        pw = self._notice_pill.width()
+        px = max(12, (self.width() - pw) // 2)
+        anchor = self._color_pill if self._color_pill.isVisible() else self._bar
+        py = anchor.y() + anchor.height() + 10
+        self._notice_pill.move(px, py)
+        self._notice_pill.setVisible(True)
+        self._notice_pill.raise_()
+        self._notice_timer.start()
+
+    def _on_color_format_changed(self, fmt: str) -> None:
+        if fmt not in COLOR_FORMATS:
+            return
+        self._color_format = fmt
+        self._color_pill.set_format(fmt)
+        cfg = load_config()
+        cfg["color_picker_format"] = fmt
+        save_config(cfg)
+        self._color_pill.set_sample(self._sample_pixel(*self._picker_px))
+        self.update()
+
+    def _sample_pixel(self, px: int, py: int) -> QColor:
+        img = self._capture.image
+        if img.isNull():
+            return QColor(0, 0, 0)
+        cx = max(0, min(img.width() - 1, px))
+        cy = max(0, min(img.height() - 1, py))
+        return img.pixelColor(cx, cy)
+
+    def _update_picker_at_logical(self, pos: QPointF) -> None:
+        self._picker_pos = pos
+        pt = pos.toPoint()
+        over_bar = self._bar.isVisible() and self._bar.geometry().contains(pt)
+        over_pill = self._color_pill.isVisible() and self._color_pill.geometry().contains(pt)
+        self._picker_over_chrome = over_bar or over_pill
+        sx, sy = self._scale_factors()
+        img = self._capture.image
+        px = max(0, min(max(0, img.width() - 1), int(pos.x() * sx)))
+        py = max(0, min(max(0, img.height() - 1), int(pos.y() * sy)))
+        self._picker_px = (px, py)
+        self._color_pill.set_sample(self._sample_pixel(px, py))
+
+    def _enter_color_picker(self) -> None:
+        self._mode = "colorpicker"
+        self._clear_selection()
+        self._bar.set_mode("colorpicker")
+        self._hovered_win = None
+        self._notice_pill.setVisible(False)
+        self._position_color_pill()
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self._update_picker_at_logical(QPointF(self.mapFromGlobal(QCursor.pos())))
+        self.update()
+
+    def _commit_color_pick(self) -> None:
+        if self._closing:
+            return
+        self._deactivate_timer.stop()
+        self._notice_timer.stop()
+        self._closing = True
+        text = format_color(self._sample_pixel(*self._picker_px), self._color_format)
+        self.hide()
+        self.colorPicked.emit(text)
+        self.close()
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._position_bar()
         if self._action_pill.isVisible() and self._mode in ("fullscreen", "window"):
             self._position_action_pill_below_bar()
+        if self._color_pill.isVisible() and self._mode == "colorpicker":
+            self._position_color_pill()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -396,6 +697,10 @@ class SnipOverlay(QWidget):
             QTimer.singleShot(250, self._arm_deactivate)
         if self._mode == "window":
             self._update_hovered_window(self.mapFromGlobal(QCursor.pos()))
+        elif self._mode == "colorpicker":
+            self._position_color_pill()
+            self._update_picker_at_logical(QPointF(self.mapFromGlobal(QCursor.pos())))
+            self.update()
 
     def _arm_deactivate(self) -> None:
         if not self._closing and self.isVisible():
@@ -468,6 +773,12 @@ class SnipOverlay(QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor if self._mode == "window" else Qt.CursorShape.CrossCursor)
 
     def _on_mode_selected(self, mode: str) -> None:
+        self._notice_timer.stop()
+        self._notice_pill.setVisible(False)
+        if mode == "colorpicker":
+            self._enter_color_picker()
+            return
+        self._color_pill.setVisible(False)
         if mode == "fullscreen":
             self._select_fullscreen()
             return
@@ -645,12 +956,60 @@ class SnipOverlay(QWidget):
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
                 self._commit_pending("done")
                 return
-        mode_map = {Qt.Key.Key_1: "rectangle", Qt.Key.Key_2: "freeform", Qt.Key.Key_3: "window", Qt.Key.Key_4: "fullscreen"}
+        mode_map = {
+            Qt.Key.Key_1: "rectangle",
+            Qt.Key.Key_2: "freeform",
+            Qt.Key.Key_3: "window",
+            Qt.Key.Key_4: "fullscreen",
+            Qt.Key.Key_6: "colorpicker",
+            Qt.Key.Key_C: "colorpicker",
+        }
+        if key in (Qt.Key.Key_5, Qt.Key.Key_T):
+            self._on_ocr_requested()
+            return
         if key in mode_map:
             self._on_mode_selected(mode_map[key])
             return
+        if self._mode == "colorpicker":
+            if key == Qt.Key.Key_Tab:
+                nxt = COLOR_FORMATS[(COLOR_FORMATS.index(self._color_format) + 1) % len(COLOR_FORMATS)]
+                self._on_color_format_changed(nxt)
+                return
+            if key == Qt.Key.Key_H:
+                self._on_color_format_changed("hex")
+                return
+            if key == Qt.Key.Key_R:
+                self._on_color_format_changed("rgb")
+                return
+            if key == Qt.Key.Key_L:
+                self._on_color_format_changed("hsl")
+                return
+            nudge_map = {
+                Qt.Key.Key_Left: (-1, 0),
+                Qt.Key.Key_Right: (1, 0),
+                Qt.Key.Key_Up: (0, -1),
+                Qt.Key.Key_Down: (0, 1),
+            }
+            if key in nudge_map:
+                dx, dy = nudge_map[key]
+                img = self._capture.image
+                nx = max(0, min(max(0, img.width() - 1), self._picker_px[0] + dx))
+                ny = max(0, min(max(0, img.height() - 1), self._picker_px[1] + dy))
+                self._picker_px = (nx, ny)
+                sx, sy = self._scale_factors()
+                self._picker_pos = QPointF((nx + 0.5) / sx, (ny + 0.5) / sy)
+                self._picker_over_chrome = False
+                self._color_pill.set_sample(self._sample_pixel(nx, ny))
+                self.update()
+                return
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+                self._commit_color_pick()
+                return
+            super().keyPressEvent(event)
+            return
         if key == Qt.Key.Key_M and (event.modifiers() & Qt.KeyboardModifier.AltModifier):
-            self._on_mode_selected(MODES[(MODES.index(self._mode) + 1) % 3])
+            cur_idx = MODES.index(self._mode) if self._mode in MODES else 0
+            self._on_mode_selected(MODES[(cur_idx + 1) % 3])
             return
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if self._mode == "window" and self._hovered_win is not None:
@@ -680,6 +1039,13 @@ class SnipOverlay(QWidget):
         if self._bar.isVisible() and self._bar.geometry().contains(pos.toPoint()):
             return
         if self._action_pill.isVisible() and self._action_pill.geometry().contains(pos.toPoint()):
+            return
+        if self._color_pill.isVisible() and self._color_pill.geometry().contains(pos.toPoint()):
+            return
+
+        if self._mode == "colorpicker":
+            self._update_picker_at_logical(pos)
+            self._commit_color_pick()
             return
 
         if self._has_selection and self._mode == "rectangle":
@@ -724,6 +1090,11 @@ class SnipOverlay(QWidget):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
+
+        if self._mode == "colorpicker":
+            self._update_picker_at_logical(pos)
+            self.update()
+            return
 
         if self._adjust_handle is not None:
             bounds = QRectF(0, 0, self.width(), self.height())
@@ -830,6 +1201,19 @@ class SnipOverlay(QWidget):
         self._freeform_pts.clear()
         self.update()
 
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if self._mode == "colorpicker":
+            delta = event.angleDelta().y()
+            if delta > 0 and self._loupe_idx > 0:
+                self._loupe_idx -= 1
+                self.update()
+            elif delta < 0 and self._loupe_idx < len(_LOUPE_GRIDS) - 1:
+                self._loupe_idx += 1
+                self.update()
+            event.accept()
+            return
+        super().wheelEvent(event)
+
     def _fill_dim_outside_rect(self, p: QPainter, hole: QRectF) -> None:
         """Fast O(1) 4-rectangle dim fill (avoids expensive QPainterPath.subtracted at 120 Hz)."""
         w, h = float(self.width()), float(self.height())
@@ -862,6 +1246,8 @@ class SnipOverlay(QWidget):
                 p.fillRect(self.rect(), _DIM_COLOR)
         elif self._mode == "fullscreen" and self._has_selection:
             pass  # Un-dimmed full screen preview
+        elif self._mode == "colorpicker":
+            pass  # Un-dimmed screen so sampled colors are 100% visually accurate
         else:
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             full_path = QPainterPath()
@@ -925,7 +1311,118 @@ class SnipOverlay(QWidget):
                     title = title[:47] + "…"
                 self._draw_window_label(p, title, sel_rect)
 
+        elif self._mode == "colorpicker" and not self._picker_over_chrome:
+            self._draw_color_loupe(p)
+
         p.end()
+
+    def _draw_color_loupe(self, p: QPainter) -> None:
+        """Render a crisp nearest-neighbor magnified pixel loupe + HEX/RGB/HSL readout."""
+        img = self._capture.image
+        if img.isNull():
+            return
+        px, py = self._picker_px
+        color = self._sample_pixel(px, py)
+        val_text = format_color(color, self._color_format)
+        coord_text = f"{px}, {py} px"
+
+        grid_n = _LOUPE_GRIDS[self._loupe_idx]
+        half = grid_n // 2
+        cell = 132 // grid_n
+        grid_px = cell * grid_n
+
+        # Card geometry (clamped to screen bounds, offset from cursor)
+        pad = 10
+        p.setFont(self._mono_font)
+        text_w = self._mono_fm.horizontalAdvance(val_text)
+        card_w = max(grid_px + 2 * pad, text_w + 48)
+        card_h = pad + grid_px + 10 + 38 + pad
+
+        cx = self._picker_pos.x() + 24.0
+        cy = self._picker_pos.y() + 24.0
+        if cx + card_w > self.width() - 12:
+            cx = self._picker_pos.x() - card_w - 24.0
+        if cy + card_h > self.height() - 12:
+            cy = self._picker_pos.y() - card_h - 24.0
+        cx = max(12.0, min(float(self.width()) - card_w - 12.0, cx))
+        cy = max(12.0, min(float(self.height()) - card_h - 12.0, cy))
+        card = QRectF(cx, cy, float(card_w), float(card_h))
+
+        # Subtle drop shadow + Fluent card background
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 72))
+        p.drawRoundedRect(card.translated(0, 4), 12, 12)
+
+        card_bg = QColor(34, 34, 34, 245) if self._pal.is_dark else QColor(249, 249, 249, 248)
+        card_border = QColor(255, 255, 255, 48) if self._pal.is_dark else QColor(0, 0, 0, 42)
+        p.setBrush(card_bg)
+        p.setPen(QPen(card_border, 1.0))
+        p.drawRoundedRect(card, 12, 12)
+
+        # Magnified pixel grid (nearest-neighbor crisp pixels)
+        gx = cx + (card_w - grid_px) / 2.0
+        gy = cy + pad
+        grid_rect = QRectF(gx, gy, float(grid_px), float(grid_px))
+
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(grid_rect, 7, 7)
+        p.save()
+        p.setClipPath(clip_path)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+
+        # Neutral backdrop for out-of-bounds pixels near screen edges
+        p.fillRect(grid_rect, QColor(42, 42, 42) if self._pal.is_dark else QColor(224, 224, 224))
+
+        src_x0 = px - half
+        src_y0 = py - half
+        src_rect = QRect(src_x0, src_y0, grid_n, grid_n).intersected(img.rect())
+        if not src_rect.isEmpty():
+            dst_x = gx + (src_rect.left() - src_x0) * cell
+            dst_y = gy + (src_rect.top() - src_y0) * cell
+            dst_rect = QRectF(dst_x, dst_y, float(src_rect.width() * cell), float(src_rect.height() * cell))
+            p.drawImage(dst_rect, img, QRectF(src_rect))
+
+        # Subtle pixel grid lines
+        p.setPen(QPen(QColor(128, 128, 128, 60), 1.0))
+        for i in range(1, grid_n):
+            lx = gx + i * cell
+            ly = gy + i * cell
+            p.drawLine(QPointF(lx, gy), QPointF(lx, gy + grid_px))
+            p.drawLine(QPointF(gx, ly), QPointF(gx + grid_px, ly))
+
+        # High-contrast center pixel reticle (outer black + inner white)
+        center_cell = QRectF(gx + half * cell, gy + half * cell, float(cell), float(cell))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(0, 0, 0, 220), 2.5))
+        p.drawRect(center_cell)
+        p.setPen(QPen(QColor(255, 255, 255, 245), 1.2))
+        p.drawRect(center_cell.adjusted(0.8, 0.8, -0.8, -0.8))
+        p.restore()
+
+        # Crisp border around the loupe grid
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(card_border, 1.0))
+        p.drawRoundedRect(grid_rect, 7, 7)
+
+        # Bottom swatch + formatted color value + coordinates
+        info_y = gy + grid_px + 10.0
+        swatch_rect = QRectF(cx + pad, info_y + 4.0, 24.0, 24.0)
+        p.setBrush(color)
+        p.setPen(QPen(card_border, 1.0))
+        p.drawRoundedRect(swatch_rect, 5, 5)
+
+        tx = swatch_rect.right() + 9.0
+        tw = card.right() - pad - tx
+        p.setFont(self._mono_font)
+        p.setPen(QColor(self._pal.text))
+        p.drawText(QRectF(tx, info_y, tw, 18.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, val_text)
+
+        p.setFont(self._coord_font)
+        p.setPen(QColor(self._pal.text_muted))
+        p.drawText(QRectF(tx, info_y + 18.0, tw, 15.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, coord_text)
 
     def _draw_badge(self, p: QPainter, text: str, anchor_rect: QRectF, prefer_top: bool = False) -> None:
         p.setFont(self._badge_font)

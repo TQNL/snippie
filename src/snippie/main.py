@@ -14,6 +14,7 @@ from .capture import capture_active_window, capture_workspace, capture_workspace
 from .clipboard import (
     auto_save_image,
     copy_image_to_clipboard,
+    copy_text_to_clipboard,
     preencode_image_async,
     save_image_with_dialog,
 )
@@ -31,7 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--daemon", action="store_true", help="Run warm background daemon for instant snips.")
     parser.add_argument("--snip", action="store_true", help="Open Windows 11 capture bar overlay (default).")
-    parser.add_argument("--mode", choices=MODES, default=None, help="Initial capture mode for --snip.")
+    parser.add_argument("--mode", choices=(*MODES, "colorpicker"), default=None, help="Initial capture mode for --snip.")
     parser.add_argument("--fullscreen", action="store_true", help="Instantly capture full screen to clipboard.")
     parser.add_argument("--active-window", action="store_true", help="Instantly capture active window to clipboard.")
     parser.add_argument("--editor", nargs="?", const="", default=None, help="Open the Windows 11 markup editor (optional image path).")
@@ -128,8 +129,13 @@ def main(argv: list[str] | None = None) -> int:
             ToastNotifier().show_snip_copied(cache_path, img.width(), img.height())
         QTimer.singleShot(150, app.quit)
 
+    def on_color_picked(color_text: str) -> None:
+        copy_text_to_clipboard(color_text)
+        QTimer.singleShot(150, app.quit)
+
     overlay.selectionPrepared.connect(on_prepared)
     overlay.captured.connect(on_captured)
+    overlay.colorPicked.connect(on_color_picked)
     overlay.cancelled.connect(app.quit)
     overlay.showFullScreen()
     return app.exec()

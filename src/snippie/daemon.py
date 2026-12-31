@@ -19,6 +19,7 @@ from .capture import capture_active_window, capture_workspace, capture_workspace
 from .clipboard import (
     auto_save_image,
     copy_image_to_clipboard,
+    copy_text_to_clipboard,
     preencode_image_async,
     save_image_with_dialog,
     save_path_with_dialog,
@@ -197,6 +198,10 @@ class SnipperDaemon(QObject):
             eff_action = "edit" if return_to_editor else action
             self._on_image_captured(img, action=eff_action)
 
+        def on_color_picked(color_text: str) -> None:
+            self._overlay = None
+            copy_text_to_clipboard(color_text)
+
         def on_cancelled() -> None:
             dismissed_by_focus_loss = bool(getattr(overlay, "_dismissed_by_focus_loss", False))
             self._overlay = None
@@ -206,6 +211,7 @@ class SnipperDaemon(QObject):
 
         overlay.selectionPrepared.connect(on_selection_prepared)
         overlay.captured.connect(on_captured)
+        overlay.colorPicked.connect(on_color_picked)
         overlay.cancelled.connect(on_cancelled)
         overlay.showFullScreen()
 
