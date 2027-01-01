@@ -652,7 +652,7 @@ class SnipEditorWindow(QMainWindow):
         self._armed_for_leave = False
         if self._clipboard_dirty:
             preencode_image_async(img)
-        self._set_tool("pen" if self._active_tool in ("crop", "none") else self._active_tool)
+        self._set_tool("pen")
         QTimer.singleShot(0, self._fit_zoom)
         self._update_buttons()
 
@@ -701,6 +701,8 @@ class SnipEditorWindow(QMainWindow):
         self._flush_auto_copy()
         if self._active_tool == "crop":
             self._cancel_crop()
+        else:
+            self._set_tool("pen")
         self._ocr_req_id = None
         self._ocr_drawer.setVisible(False)
         if self._owns_ocr:
